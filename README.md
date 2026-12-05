@@ -2,217 +2,152 @@
 
 **AI-Driven Universal Verification Optimization — Runtime / Instantaneous**
 
-A project-agnostic, coverage-driven verification accelerator for hardware RTL
-simulation. It attaches reinforcement-learning agents to an **unmodified**
-third-party HDL/testbench and steers the verification environment while the
-simulator is still running.
+A project-agnostic, coverage-driven verification acceleration framework for RTL.
+It observes a running simulation, learns which stimulus decisions actually close
+coverage, and steers the verification environment — **without reading, editing or
+regenerating a single line of RTL, testbench, UVM or coverage-model source.**
 
-## Two optimizers, one measurement harness
+Target platform for this release: **Siemens QuestaSim on Windows**,
+**SystemVerilog / UVM**, **Python RL/ANN engine running entirely locally**
+(numpy only — no external model APIs).
 
-| Arm | What it may touch | Decision cadence |
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  baseline (no AI)          blackbox (AI, logs only)      runtime (AI, live)  │
+│  ─────────────────         ───────────────────────       ──────────────────  │
+│  seed sweep                seed + plusarg profiles       everything above   │
+│  no adaptation             run length, early abort       + mid-run steering  │
+│                            transcript + UCDB            through SRIE        │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 1. What it does
+
+Functional coverage closes slowly because uniform constrained-random stimulus
+keeps re-hitting the same easy bins while the corners stay dark. An engineer
+fixes this by hand: read the coverage report, guess a constraint, re-run, repeat.
+
+AId-UVO-RT automates that loop with a local reinforcement-learning agent that is
+allowed to touch exactly one thing: **the simulator's control surface**. Three
+interfaces, in increasing order of power:
+
+| Mode | What the AI can do | What it can see |
 |---|---|---|
-| **AI + simulator runtime (SRIE)** | live hierarchy, signals, flags, memory geometry via VPI; forces DUT input nets for one force window | every write-clock edge |
-| **AI + simulator black box** | command line (`-sv_seed`, clock-ratio plusargs, verbosity, test name), transcript, UCDB | per run, and *during* a run (tail the log, stop early) |
-| **No AI baseline** | nothing; fixed random seeds and clock ratios | none |
+| **baseline** | nothing — sequential seeds (control group) | nothing |
+| **blackbox** | pick the seed, the plusarg profile, the run length, abort a useless run | transcript + coverage database, after or during the run |
+| **runtime** | everything above **plus** drive discovered input ports, install value-change triggers, and decide how far to run — *inside* the simulation | live hierarchy, live signal values, live coverage, live events |
 
-All three arms run the **same runner, the same testbench and the same coverage
-model**, so the only difference is the optimiser. That is what makes the
-side-by-side comparison meaningful.
-
-Nothing in the toolchain edits RTL, testbench, sequence or UVM source. The
-runtime arm only uses the simulator's own VPI handles; the black-box arm only
-uses knobs the environment already exposes.
+All three modes share one reward function, one coverage model, one budget
+accounting and one reporting path, so the comparison between them is
+apples-to-apples. That is the point of the project.
 
 ---
 
-## Architecture
+## 2. The non-intrusiveness promise (and how it is enforced)
 
-```text
-                 ┌────────────────────────────────────────────────┐
-                 │            Python optimizer (local)            │
-                 │                                                │
-                 │  discovery ─► semantic map ─► probe plan       │
-                 │       │                          │             │
-                 │       ▼                          ▼             │
-                 │  coverage tracker  ◄──── normalized events     │
-                 │       │                          ▲             │
-                 │       ▼                          │             │
-                 │  RL agent (Q / bandit / DQN) ────┘             │
-                 │       │                                        │
-                 │       ▼                                        │
-                 │  action: write / read / idle / corner payload  │
-                 └───────┬───────────────────────────┬────────────┘
-                         │ TCP, non-blocking         │ subprocess
-                         ▼                           ▼
-        ┌────────────────────────────┐   ┌──────────────────────────┐
-        │ aid_uvo_vpi.dll (SRIE)     │   │ vsim (black-box arm)     │
-        │  - walks hierarchy (VPI)   │   │  -sv_seed / plusargs     │
-        │  - samples probes per step │   │  transcript, UCDB        │
-        │  - pre-edge snapshot       │   │  early stop on goal      │
-        │  - force/release window    │   └──────────────────────────┘
-        └────────────┬───────────────┘
-                     ▼
-        ┌────────────────────────────┐
-        │ Questa: unmodified DUT+TB  │
-        └────────────────────────────┘
-```
+The optimizer is a **blackbox with respect to source** and a **whitebox with
+respect to the simulator**. It never:
 
-More diagrams: [`docs/diagrams.md`](docs/diagrams.md).
+* opens, parses, greps, rewrites or generates `.sv`, `.svh`, `.v`, `.vhd`, UVM
+  packages, or coverage-model code;
+* imports an HDL parser or elaborator;
+* calls an external AI/model API;
+* needs a single project-specific name in its own code.
 
----
+It only uses what the simulator exposes at run time:
 
-## Quick start (Windows)
+| Need | Mechanism | Touches source? |
+|---|---|---|
+| hierarchy | `describe` / `find` (Tcl) or FLI | no |
+| signal values | `examine` (Tcl) or FLI | no |
+| stimulus control | `force` / `release` on existing ports | no |
+| events | `when` triggers pushing JSON over the channel | no |
+| run control | `run` / `stop` / `run -all` | no |
+| coverage | `coverage report -xml` / `vcover report -xml` (UCIS) | no |
+| instrumentation | simulator switches (`vopt +cover=...`) | no |
+
+This is checked mechanically, not just claimed:
 
 ```bat
-:: 1. Python environment (NumPy only; matplotlib optional)
-scripts\setup_env.bat
-
-:: 2. Build the VPI shim (needs MSVC + Questa headers)
-vpi\build_vpi.bat "C:\questasim64_2023.4"
-
-:: 3. Compile RTL + UVM testbench
-sim\compile.bat "C:\questasim64_2023.4"
-
-:: 4. Interactive menu: choose mode, RL algorithm, runs, seed, coverage goal
-sim\run_optimizer.bat
+python -m aiduvo lint
 ```
 
-One-command three-way comparison:
+`aiduvo/lint/nonintrusive.py` walks the framework packages and fails on HDL file
+extension literals, HDL-parser imports, example-design references, run-time HDL
+file access, network / hosted-AI client imports, and any attempt to execute a
+compiler from the framework. It runs in `05_selftest.bat` and in CI.
 
-```bat
-sim\run_all_modes.bat 10 90 1
+
+
+
+## 3. How it works (short version)
+
+```
+   ┌───────────────┐   observe (coverage, signals, events)   ┌──────────────────┐
+   │  Simulator    │ ──────────────────────────────────────► │                  │
+   │  QuestaSim    │                                         │   RL / ANN       │
+   │  (vsim)       │ ◄────────────────────────────────────── │   engine         │
+   └───────────────┘   act (force, run quantum, seed, knobs) └──────────────────┘
+              ▲                                                       │
+              │            ┌───────────────────────────┐              │
+              └────────────┤  SRIE  (Tcl / VPI / FLI)  │◄─────────────┘
+                           └───────────────────────────┘
 ```
 
-Individual arms:
+* **Outer loop (inter-run)** — after each run: which seed strategy, which
+  coverage group to focus on, which knob profile. A contextual bandit is the
+  right tool here: only a handful of decisions per campaign.
+* **Inner loop (intra-run)** — inside a live simulation, every
+  `quantum_cycles`: read the coverage snapshot, sample signals, pick a stimulus
+  bias (`hold / low / high / toggle / random_walk / release`) and a run quantum.
+  PPO or DQN fits this better because there are many decisions per run.
 
-```bat
-sim\run_baseline.bat   12 90 1
-sim\run_blackbox_ai.bat 12 bandit 90 1
-sim\run_runtime_ai.bat bandit_thompson 95 4000 1 54321
-```
 
-No simulator at hand? The runtime pipeline can be exercised with a synthetic
-backend, clearly labelled as such:
 
-```bat
-python -m aid_uvo runtime --backend mock --algo qlearning --max-cycles 2000 --out results\smoke
-```
+## 4. Results and methodology
 
-Every artifact produced by the mock backend carries `"synthetic": true` and the
-report prints a warning. It validates plumbing; it is **not** evidence about the
-DUT.
+The framework's job is to *produce* the comparison, on *your* design. The
+deliverable therefore ships:
+
+* the measurement machinery (`python -m aiduvo compare`, `sweep`, report generator);
+* the exact methodology, including which numbers mean what and how to avoid
+  kidding yourself ([docs/09-results-and-methodology.md](docs/09-results-and-methodology.md));
+* a results template whose tables `03_compare.bat` fills in
+  ([results/](results/)).
+
+Reported metrics per campaign: final closure, closure at the baseline's cycle
+budget, cycles-to-target, simulated cycles, simulated time, wall time, per-group
+closure, and the remaining hard bins.
+
+> **On the synthetic backend.** `--mock` runs a fake simulator that speaks the
+> real protocol and writes real UCIS XML. It proves the pipeline learns and that
+> all three modes are measured identically. It is *not* a QuestaSim measurement
+> and no speedup number from it should be quoted for any real design. Real
+> numbers require `01_compile.bat` plus a `questa` backend.
 
 ---
 
-## What you get per run
 
-```text
-results/<arm>_<timestamp>/
-├── result.json          common schema, consumed by the comparison report
-├── progress.csv         elapsed_s, coverage, sim_time_ns, samples
-├── coverage.json        bin-by-bin hits with first-hit simulation time
-├── timeline.json        coverage progress series
-├── reflection.md        runtime only: how signals were identified
-├── signal_map.json      runtime only: roles, confidence, rejected candidates
-├── probe_plan.json      runtime only: subscribed probes + coverpoint wrappers
-├── inventory.dump       runtime only: VPI hierarchy dump (replayable offline)
-├── decisions.jsonl      runtime only: one line per decision (state, action, reward)
-├── campaign.jsonl       black box only: one line per run
-└── runs/                black box only: per-run log, UCDB, vcover text, JSON
-```
+## 5. Constraints and honest limitations
 
-`comparison.md` is generated by the study/report step:
-
-| Arm | Coverage | Coverage @ budget | Time to target | AUC | Speed-up |
-|---|---:|---:|---:|---:|---:|
-| No AI | *measured* | *measured* | *measured* | *measured* | 1.00x |
-| AI + black box | *measured* | *measured* | *measured* | *measured* | *measured* |
-| AI + runtime | *measured* | *measured* | *measured* | *measured* | *measured* |
-
+* **QuestaSim + SystemVerilog/UVM is the only validated target.** The
+  architecture is simulator-agnostic (everything goes through a transport and a
+  command vocabulary), but VCS/Xcelium/Riviera and VHDL backends are future work,
+  not shipped.
+* **The Tcl command surface varies between QuestaSim releases.** Every capability
+  is probed at session start (`aiduvo srie probe`) and the framework degrades
+  gracefully. If `describe` is unhelpful on your release, the fallback is
+  `find`, then a hierarchy dump you provide.
+* **Forcing input ports changes stimulus, not the checker.** It cannot create
+  coverage that requires internal state the DUT never reaches on its own.
+* **A knob inventory is user data.** The framework cannot invent plusargs — they
+  live inside your testbench, which it is not allowed to read. You provide
+  `config/knobs.json` (or run `aiduvo knobs` for a template) and the optimizer
+  explores the profiles you declare.
+* **The FLI shim is a reference implementation.** It compiles against the Questa
+  FLI headers and follows the documented `mti` API, but it has not been validated
+  on every release. The Tcl transports are the supported path.
 
 ---
-
-## How the runtime arm works, in one paragraph
-
-The shim walks the elaborated design with VPI and reports every scope, net,
-width and direction. A **semantic metadata layer** turns those names and shapes
-into roles (`wclk`, `winc`, `wdata`, `wfull`, …) — it never reads HDL. A **probe
-plan** subscribes to the role nets, and on every write-clock edge the shim sends
-a *pre-edge* snapshot (the values the DUT decided on, not the post-edge
-registers). The tracker maps each edge to canonical coverage bins, the agent
-picks an action, and the shim opens a **force window** on the enable/payload
-nets at the end of the time step before the next edge, then releases it right
-after. The TB driver is never modified; its value reappears when the window
-closes. Decision latency is exactly one clock edge.
-
-Details: [`docs/02_srie_runtime.md`](docs/02_srie_runtime.md).
-
----
-
-## Canonical coverage model
-
-A tool-independent bin space (40 bins) that can be filled from either channel:
-
-* write/read occupancy buckets, accepted vs blocked traffic,
-* full / almost-full / empty / almost-empty boundaries and transitions,
-* pointer wrap, fill, drain, concurrent read/write, blocked-both,
-* payload classes (all-zero, all-ones, 0xA5, 0x5A, alternating, walking bit, MSB).
-
-Payload bins cannot be seen in a log, so every comparison is computed on the
-**31-bin log-observable subset**, while runtime mode additionally reports the
-full 40-bin space. Full table: [`docs/05_coverage_model.md`](docs/05_coverage_model.md).
-
----
-
-## Repository layout
-
-```text
-.
-├── aid_uvo/                  Python optimizer package
-│   ├── common/               config, paths, logging, seeding
-│   ├── coverage/             bin space, tracker, progress, transcript, UCDB
-│   ├── discovery/            hierarchy, semantic roles, probe plan
-│   ├── rl/                   features, Q-learning, bandits, NumPy DQN
-│   ├── runtime/              protocol, TCP bridge, launcher, agent loop
-│   ├── blackbox/             run space, Questa runner, campaign
-│   ├── baseline/             constrained-random arm
-│   ├── report/               three-way comparison, plots
-│   ├── experiments/          artifact schema, study driver
-│   └── cli.py                command line + interactive menu
-├── vpi/                      native SRIE shim (C + build script)
-├── sim/                      Questa batch scripts (interactive + per-arm)
-├── scripts/                  environment setup, archiver
-├── config/aid_uvo.json       all defaults, no code change needed to tune
-├── docs/                     10 focused documents + diagrams
-├── results/                  artifacts and the illustrative template
-└── Testbench_UVM/            sample async-FIFO RTL + UVM TB (reference only)
-```
-
----
-
-## Documentation
-
-| Document | Contents |
-|---|---|
-| [01 Architecture](docs/01_architecture.md) | components, data flow, process model, failure containment |
-| [02 SRIE runtime](docs/02_srie_runtime.md) | discovery, edge semantics, force window, decision latency |
-| [03 Black box](docs/03_blackbox_optimizer.md) | legal channels, run space, strategies, early stop |
-| [04 RL design](docs/04_rl_design.md) | MDP, state/action/reward, algorithms, hyperparameters |
-| [05 Coverage model](docs/05_coverage_model.md) | every bin, observability, fairness |
-| [06 Usage guide](docs/06_usage_guide.md) | all commands, menus, artifacts |
-| [07 Questa/VPI setup](docs/07_questa_vpi_setup.md) | build, load, plusargs, verification, errors |
-| [08 Comparison methodology](docs/08_comparison_methodology.md) | metrics, budget rules, statistics |
-| [09 Extending](docs/09_extending.md) | other simulators/HDLs, new bins, new agents |
-| [10 FAQ / troubleshooting](docs/10_faq_troubleshooting.md) | symptoms and fixes |
-
----
-
-## Honest status
-
-* The sample design (`Testbench_UVM/`, asynchronous FIFO with a UVM TB) compiles
-  and runs with Questa on Windows; the scripts here target that flow.
-* Universality is a direction, not a claim. Name/shape rules cover common
-  streaming/buffered interfaces; `runtime.role_overrides` exists precisely
-  because heuristics are not omniscient. Ports to other simulators keep the same
-  wire protocol (see doc 09).
-
